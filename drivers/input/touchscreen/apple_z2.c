@@ -1681,6 +1681,11 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	z2->tx_buf[1] = 0xa1;
 	apple_z2_avoid_short_dma(z2, &ack_xfer);
 	reinit_completion(&z2->boot_irq);
+	/* The final boot write may raise the ready edge before it returns. */
+	if (defer_irq_wait && z2->upload_irq_masked) {
+		z2->upload_irq_masked = false;
+		enable_irq(z2->spidev->irq);
+	}
 	error = spi_sync_transfer(z2->spidev, &blob_xfer, 1);
 	if (error)
 		return error;
@@ -1709,11 +1714,6 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 						  APPLE_Z2_STATE_HBPP_READY);
 		if (error)
 			return error;
-	}
-
-	if (defer_irq_wait && z2->upload_irq_masked) {
-		z2->upload_irq_masked = false;
-		enable_irq(z2->spidev->irq);
 	}
 
 	if (!defer_irq_wait)
@@ -1797,15 +1797,11 @@ static int apple_z2_wait_ready_irq(struct apple_z2 *z2, u32 timeout_ms)
 {
 	if (!apple_z2_wait_firmware_irq(z2, timeout_ms))
 		return -ETIMEDOUT;
+
+	dev_dbg(&z2->spidev->dev, "firmware ready IRQ received\n");
 	if (!apple_z2_is_j172(z2) && !apple_z2_is_iphone7_plus(z2))
 		return 0;
 
-	if (apple_z2_is_j172(z2) &&
-	    !apple_z2_wait_firmware_irq(z2, timeout_ms))
-		return -ETIMEDOUT;
-
-	dev_dbg(&z2->spidev->dev, "firmware ready IRQ%s received\n",
-		apple_z2_is_j172(z2) ? "s" : "");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_HBPP_READY,
 					 APPLE_Z2_STATE_FIRMWARE_READY);
 }
