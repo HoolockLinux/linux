@@ -51,6 +51,7 @@
 #define APPLE_Z2_CMD_LAST                0xE1
 #define APPLE_Z2_CMD_WAKE                0xEE
 #define APPLE_Z2_CMD_SIZE                16
+#define APPLE_Z2_FW_MAX_CHUNK_SIZE       16384
 #define APPLE_Z2_RAW_XFER_MAX_SIZE       64
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
 #define APPLE_Z2_HBPP_CMD_BLOB           0x3001
@@ -1633,60 +1634,109 @@ apple_z2_hbpp14_init_command(const u8 *data, u32 size)
 	return APPLE_Z2_HBPP14_INIT_GEN1_READY;
 }
 
+static int apple_z2_sync_firmware_blob(struct apple_z2 *z2, const u8 *data,
+				       u32 size, u8 bits_per_word,
+				       bool full_duplex)
+{
+	struct spi_transfer single_xfer = {
+		.tx_buf = data,
+		.len = size,
+		.bits_per_word = bits_per_word,
+	};
+	struct spi_transfer *xfers __free(kfree) = NULL;
+	u8 *rx_alloc __free(kvfree) = NULL;
+	struct spi_message msg;
+	unsigned int count;
+	unsigned int i;
+	size_t offset;
+	u8 *rx_data;
+
+	if (!full_duplex)
+		return spi_sync_transfer(z2->spidev, &single_xfer, 1);
+
+	if (size <= APPLE_Z2_RX_BUF_SIZE) {
+		rx_data = z2->rx_buf;
+		memset(rx_data, 0, size);
+	} else {
+		rx_alloc = kvzalloc(size, GFP_KERNEL);
+		if (!rx_alloc)
+			return -ENOMEM;
+		rx_data = rx_alloc;
+	}
+
+	if (size <= APPLE_Z2_FW_MAX_CHUNK_SIZE) {
+		single_xfer.rx_buf = rx_data;
+		return spi_sync_transfer(z2->spidev, &single_xfer, 1);
+	}
+
+	count = DIV_ROUND_UP(size, APPLE_Z2_FW_MAX_CHUNK_SIZE);
+	xfers = kcalloc(count, sizeof(*xfers), GFP_KERNEL);
+	if (!xfers)
+		return -ENOMEM;
+
+	spi_message_init(&msg);
+	for (i = 0, offset = 0; i < count; i++) {
+		size_t chunk_size = min_t(size_t, size - offset,
+					       APPLE_Z2_FW_MAX_CHUNK_SIZE);
+
+		xfers[i].tx_buf = data + offset;
+		xfers[i].rx_buf = rx_data + offset;
+		xfers[i].len = chunk_size;
+		xfers[i].bits_per_word = bits_per_word;
+		spi_message_add_tail(&xfers[i], &msg);
+		offset += chunk_size;
+	}
+
+	return spi_sync(z2->spidev, &msg);
+}
+
 static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 				       u32 size, bool init, bool last_init,
 				       bool defer_irq_wait)
 {
-	struct spi_transfer blob_xfer = {
-		.tx_buf = data,
-		.len = size,
-		.bits_per_word = 8,
-	};
 	struct spi_transfer ack_xfer = {
 		.tx_buf = z2->tx_buf,
 		.len = 2,
 		.bits_per_word = 8,
 	};
-	bool mobile_init = (apple_z2_is_j172(z2) ||
-			    apple_z2_is_iphone7_plus(z2)) && init;
+	bool mobile = apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2);
+	bool mobile_init = mobile && init;
 	enum apple_z2_hbpp14_init_kind init_kind = mobile_init ?
 		apple_z2_hbpp14_init_command(data, size) :
 		APPLE_Z2_HBPP14_INIT_INVALID;
+	u8 bits_per_word = 8;
 	int error;
 
-	/*
-	 * iPhone 7 Plus firmware stores HBPP byte streams in 8-bit wire order.
-	 * SmartIO may still DMA these transfers, but using 16-bit SPI words would
-	 * swap every byte pair a second time.
-	 */
-	if (!init && !apple_z2_is_iphone7_plus(z2) &&
+	/* Mobile MTFW payloads are stored in their exact 8-bit wire order. */
+	if (!init && !mobile &&
 	    size >= z2->bpw16_min_len)
-		blob_xfer.bits_per_word = 16;
+		bits_per_word = 16;
 
 	dev_dbg(&z2->spidev->dev, "firmware blob len=%u bpw=%u\n",
-		size, blob_xfer.bits_per_word);
+		size, bits_per_word);
 
 	if (mobile_init) {
 		if (init_kind == APPLE_Z2_HBPP14_INIT_INVALID)
 			return dev_err_probe(&z2->spidev->dev, -EINVAL,
 					     "invalid HBPP14 readiness command\n");
-		if (init_kind == APPLE_Z2_HBPP14_INIT_GEN2_READY) {
-			memset(z2->rx_buf, 0, size);
-			blob_xfer.rx_buf = z2->rx_buf;
-		}
 	}
-	apple_z2_avoid_short_dma(z2, &blob_xfer);
 
 	z2->tx_buf[0] = 0x1a;
 	z2->tx_buf[1] = 0xa1;
-	apple_z2_avoid_short_dma(z2, &ack_xfer);
+	if (mobile) {
+		memset(z2->rx_buf, 0, ack_xfer.len);
+		ack_xfer.rx_buf = z2->rx_buf;
+	} else {
+		apple_z2_avoid_short_dma(z2, &ack_xfer);
+	}
 	reinit_completion(&z2->boot_irq);
 	/* The final boot write may raise the ready edge before it returns. */
 	if (defer_irq_wait && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
 		enable_irq(z2->spidev->irq);
 	}
-	error = spi_sync_transfer(z2->spidev, &blob_xfer, 1);
+	error = apple_z2_sync_firmware_blob(z2, data, size, bits_per_word,
+					    mobile);
 	if (error)
 		return error;
 

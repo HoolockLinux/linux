@@ -66,7 +66,6 @@
 		spi-cs-setup-delay-ns = <10000>;
 		spi-cs-hold-delay-ns = <10000>;
 		spi-cs-inactive-delay-ns = <10000>;
-		apple,z2-bpw16-min-len = <17>;
 		apple,z2-no-init-ack;
 		pinctrl-names = "display-sync-active";
 		pinctrl-0 = <&touch_display_sync_active>;
