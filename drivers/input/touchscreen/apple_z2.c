@@ -1604,8 +1604,26 @@ static const u8 *apple_z2_build_hbpp14_cal(struct apple_z2 *z2,
 	return no_free_ptr(blob_data);
 }
 
+static bool apple_z2_hbpp14_ready_command(const u8 *data, u32 size)
+{
+	unsigned int i;
+
+	if (size == 4)
+		return data[0] == 0x1a && data[1] == 0xa1 &&
+		       data[2] == 0x18 && data[3] == 0xe1;
+	if (size != 16 || data[0] != 0x1a || data[1] != 0xa1)
+		return false;
+
+	for (i = 2; i < size; i += 2)
+		if (data[i] != 0x18 || data[i + 1] != 0xe1)
+			return false;
+
+	return true;
+}
+
 static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
-				       u32 size, bool init, bool defer_irq_wait)
+				       u32 size, bool init, bool last_init,
+				       bool defer_irq_wait)
 {
 	struct spi_transfer blob_xfer = {
 		.tx_buf = data,
@@ -1617,6 +1635,12 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 		.len = 2,
 		.bits_per_word = 8,
 	};
+	bool mobile_init = (apple_z2_is_j172(z2) ||
+			    apple_z2_is_iphone7_plus(z2)) && init;
+	bool ready_command = mobile_init &&
+			     apple_z2_hbpp14_ready_command(data, size);
+	bool gen1_sync = mobile_init && size == 2 &&
+			 data[0] == 0x19 && data[1] == 0xc1;
 	bool ready;
 	int error;
 
@@ -1632,13 +1656,14 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	dev_dbg(&z2->spidev->dev, "firmware blob len=%u bpw=%u\n",
 		size, blob_xfer.bits_per_word);
 
-	if ((apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2)) && init) {
-		if (size != 4 || data[0] != 0x1a || data[1] != 0xa1 ||
-		    data[2] != 0x18 || data[3] != 0xe1)
+	if (mobile_init) {
+		if (!ready_command && !gen1_sync)
 			return dev_err_probe(&z2->spidev->dev, -EINVAL,
 					     "invalid HBPP14 readiness command\n");
-		memset(z2->rx_buf, 0, size);
-		blob_xfer.rx_buf = z2->rx_buf;
+		if (ready_command) {
+			memset(z2->rx_buf, 0, size);
+			blob_xfer.rx_buf = z2->rx_buf;
+		}
 	}
 	apple_z2_avoid_short_dma(z2, &blob_xfer);
 
@@ -1650,11 +1675,12 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	if (error)
 		return error;
 
-	if ((apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2)) && init) {
+	if (ready_command && last_init) {
 		ready = z2->rx_buf[0] == 0x1f && z2->rx_buf[1] == 0x01;
 		if (!ready)
 			return dev_err_probe(&z2->spidev->dev, -EPROTO,
-					     "touch controller not ready\n");
+					     "touch controller not ready (HBPP14 reply: %*ph)\n",
+					     min_t(u32, size, 16), z2->rx_buf);
 		dev_dbg(&z2->spidev->dev, "HBPP14 ready\n");
 	}
 
@@ -1664,7 +1690,7 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 			return error;
 		apple_z2_post_ack_delay(z2);
 	}
-	if ((apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2)) && init) {
+	if (ready_command && last_init) {
 		error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_BOOT_IRQ,
 						  APPLE_Z2_STATE_HBPP_READY);
 		if (error)
@@ -1885,16 +1911,23 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		case LOAD_COMMAND_INIT_PAYLOAD:
 		case LOAD_COMMAND_SEND_BLOB: {
 			const u8 *blob = fw->data + fw_idx;
+			bool last_init;
 
 			if (size > fw->size - fw_idx)
 				return -EINVAL;
 			init = load_cmd == LOAD_COMMAND_INIT_PAYLOAD;
 			next_idx = round_up(fw_idx + size, 4);
+			last_init = init &&
+				(next_idx > fw->size ||
+				 fw->size - next_idx < 2 * sizeof(__le32) ||
+				 get_unaligned_le32(fw->data + next_idx) !=
+					 LOAD_COMMAND_INIT_PAYLOAD);
 			defer_irq_wait = next_idx <= fw->size &&
 				fw->size - next_idx >= 2 * sizeof(__le32) &&
 				get_unaligned_le32(fw->data + next_idx) ==
 					LOAD_COMMAND_WAIT_IRQ;
 			error = apple_z2_send_firmware_blob(z2, blob, size, init,
+							    last_init,
 							    defer_irq_wait);
 			if (error)
 				return error;
@@ -1904,7 +1937,9 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		case LOAD_COMMAND_RAW_XFER:
 			if (size > fw->size - fw_idx)
 				return -EINVAL;
-			error = apple_z2_send_firmware_raw_xfer(z2, fw->data + fw_idx, size);
+			error = apple_z2_send_firmware_raw_xfer(z2,
+								fw->data + fw_idx,
+								size);
 			if (error)
 				return error;
 			fw_idx += size;
@@ -1926,7 +1961,9 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			if (IS_ERR(data))
 				return PTR_ERR(data);
 			if (data) {
-				error = apple_z2_send_firmware_blob(z2, data, size, false, false);
+				error = apple_z2_send_firmware_blob(z2, data, size,
+								    false, false,
+								    false);
 				if (error)
 					return error;
 			}
@@ -1958,7 +1995,7 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			if (IS_ERR(data))
 				return PTR_ERR(data);
 			error = apple_z2_send_firmware_blob(z2, data, size,
-							    false, false);
+							    false, false, false);
 			if (error)
 				return error;
 			break;
