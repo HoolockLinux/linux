@@ -14,3 +14,7 @@
 	compatible = "apple,j208", "apple,t8011", "apple,arm-platform";
 	model = "Apple iPad Pro 2 (10.5-inch) (Cellular)";
 };
+
+&touchscreen {
+	compatible = "apple,j208-touchscreen";
+};

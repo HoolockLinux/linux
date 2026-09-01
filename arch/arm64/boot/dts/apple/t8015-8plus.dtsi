@@ -7,3 +7,10 @@
 
 /* The 8 Plus has minor differences like 1 more camera, 1 GiB of RAM more and a bigger display. */
 #include "t8015-8.dtsi"
+
+&touchscreen {
+	compatible = "apple,d21-touchscreen";
+	firmware-name = "apple/dfrmtfw-d21-c1f5e-4.bin";
+	touchscreen-size-x = <1080>;
+	touchscreen-size-y = <1920>;
+};

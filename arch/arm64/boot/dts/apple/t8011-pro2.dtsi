@@ -10,6 +10,10 @@
 / {
 	chassis-type = "tablet";
 
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -38,6 +42,43 @@
 			gpios = <&pinctrl_ap 40 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEUP>;
 		};
+	};
+};
+
+&pinctrl_ap {
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(205, 1)>,
+			 <APPLE_PINMUX(206, 1)>,
+			 <APPLE_PINMUX(207, 1)>;
+	};
+};
+
+&spi3 {
+	cs-gpios = <&pinctrl_ap 203 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,j207-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+		spi-cpol;
+		spi-cpha;
+		spi-cs-setup-delay-ns = <10000>;
+		spi-cs-hold-delay-ns = <10000>;
+		spi-cs-inactive-delay-ns = <10000>;
+		apple,z2-bpw16-min-len = <17>;
+		apple,z2-no-init-ack;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		interrupts-extended = <&pinctrl_ap 104 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 103 GPIO_ACTIVE_LOW>;
+		power-ldo-gpios = <&pinctrl_ap 120 GPIO_ACTIVE_HIGH>;
+		display-sync-gpios = <&pinctrl_ap 205 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 206 GPIO_ACTIVE_HIGH>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-j207-k1f19-2.bin";
+		touchscreen-size-x = <1668>;
+		touchscreen-size-y = <2224>;
 	};
 };
 

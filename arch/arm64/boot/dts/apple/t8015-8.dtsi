@@ -10,8 +10,32 @@
 
 / {
 	chassis-type = "handset";
+
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
 };
 
 &dwi_bl {
 	status = "okay";
+};
+
+&spi1 {
+	cs-gpios = <&pinctrl_ap 138 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,d20-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <3000000>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		interrupts-extended = <&pinctrl_ap 102 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 33 GPIO_ACTIVE_LOW>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-d20-c1f5d-3.bin";
+		touchscreen-size-x = <750>;
+		touchscreen-size-y = <1334>;
+	};
 };

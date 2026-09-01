@@ -26,6 +26,13 @@
 		clock-output-names = "clkref";
 	};
 
+	spi1_nclk: clock-spi1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <60000000>;
+		clock-output-names = "spi1_nclk";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -323,6 +330,20 @@
 			status = "disabled";
 		};
 
+		spi1: spi@22e404000 {
+			compatible = "apple,t8015-spi", "apple,t8010-spi", "apple,spi";
+			reg = <0x2 0x2e404000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 292 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi1_nclk>;
+			pinctrl-0 = <&spi1_pins>;
+			pinctrl-names = "default";
+			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		serial0: serial@22e600000 {
 			compatible = "apple,s5l-uart";
 			reg = <0x2 0x2e600000 0x0 0x4000>;
@@ -493,6 +514,12 @@
 			i2c3_pins: i2c3-pins {
 				pinmux = <APPLE_PINMUX(184, 1)>,
 					 <APPLE_PINMUX(183, 1)>;
+			};
+
+			spi1_pins: spi1-pins {
+				pinmux = <APPLE_PINMUX(135, 1)>,
+					 <APPLE_PINMUX(136, 1)>,
+					 <APPLE_PINMUX(137, 1)>;
 			};
 		};
 
