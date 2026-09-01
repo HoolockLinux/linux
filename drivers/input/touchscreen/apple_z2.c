@@ -1604,21 +1604,33 @@ static const u8 *apple_z2_build_hbpp14_cal(struct apple_z2 *z2,
 	return no_free_ptr(blob_data);
 }
 
-static bool apple_z2_hbpp14_ready_command(const u8 *data, u32 size)
+enum apple_z2_hbpp14_init_kind {
+	APPLE_Z2_HBPP14_INIT_INVALID,
+	APPLE_Z2_HBPP14_INIT_GEN1_SYNC,
+	APPLE_Z2_HBPP14_INIT_GEN1_READY,
+	APPLE_Z2_HBPP14_INIT_GEN2_READY,
+};
+
+static enum apple_z2_hbpp14_init_kind
+apple_z2_hbpp14_init_command(const u8 *data, u32 size)
 {
 	unsigned int i;
 
+	if (size == 2 && data[0] == 0x19 && data[1] == 0xc1)
+		return APPLE_Z2_HBPP14_INIT_GEN1_SYNC;
 	if (size == 4)
 		return data[0] == 0x1a && data[1] == 0xa1 &&
-		       data[2] == 0x18 && data[3] == 0xe1;
+			       data[2] == 0x18 && data[3] == 0xe1 ?
+			       APPLE_Z2_HBPP14_INIT_GEN2_READY :
+			       APPLE_Z2_HBPP14_INIT_INVALID;
 	if (size != 16 || data[0] != 0x1a || data[1] != 0xa1)
-		return false;
+		return APPLE_Z2_HBPP14_INIT_INVALID;
 
 	for (i = 2; i < size; i += 2)
 		if (data[i] != 0x18 || data[i + 1] != 0xe1)
-			return false;
+			return APPLE_Z2_HBPP14_INIT_INVALID;
 
-	return true;
+	return APPLE_Z2_HBPP14_INIT_GEN1_READY;
 }
 
 static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
@@ -1637,11 +1649,9 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	};
 	bool mobile_init = (apple_z2_is_j172(z2) ||
 			    apple_z2_is_iphone7_plus(z2)) && init;
-	bool ready_command = mobile_init &&
-			     apple_z2_hbpp14_ready_command(data, size);
-	bool gen1_sync = mobile_init && size == 2 &&
-			 data[0] == 0x19 && data[1] == 0xc1;
-	bool ready;
+	enum apple_z2_hbpp14_init_kind init_kind = mobile_init ?
+		apple_z2_hbpp14_init_command(data, size) :
+		APPLE_Z2_HBPP14_INIT_INVALID;
 	int error;
 
 	/*
@@ -1657,10 +1667,10 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 		size, blob_xfer.bits_per_word);
 
 	if (mobile_init) {
-		if (!ready_command && !gen1_sync)
+		if (init_kind == APPLE_Z2_HBPP14_INIT_INVALID)
 			return dev_err_probe(&z2->spidev->dev, -EINVAL,
 					     "invalid HBPP14 readiness command\n");
-		if (ready_command) {
+		if (init_kind == APPLE_Z2_HBPP14_INIT_GEN2_READY) {
 			memset(z2->rx_buf, 0, size);
 			blob_xfer.rx_buf = z2->rx_buf;
 		}
@@ -1675,13 +1685,12 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	if (error)
 		return error;
 
-	if (ready_command && last_init) {
-		ready = z2->rx_buf[0] == 0x1f && z2->rx_buf[1] == 0x01;
-		if (!ready)
+	if (init_kind == APPLE_Z2_HBPP14_INIT_GEN2_READY && last_init) {
+		if (z2->rx_buf[0] != 0x1f || z2->rx_buf[1] != 0x01)
 			return dev_err_probe(&z2->spidev->dev, -EPROTO,
 					     "touch controller not ready (HBPP14 reply: %*ph)\n",
 					     min_t(u32, size, 16), z2->rx_buf);
-		dev_dbg(&z2->spidev->dev, "HBPP14 ready\n");
+		dev_dbg(&z2->spidev->dev, "HBPP14 GEN2 ready\n");
 	}
 
 	if (!init || !z2->no_init_ack) {
@@ -1690,7 +1699,12 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 			return error;
 		apple_z2_post_ack_delay(z2);
 	}
-	if (ready_command && last_init) {
+	if (last_init &&
+	    (init_kind == APPLE_Z2_HBPP14_INIT_GEN1_READY ||
+	     init_kind == APPLE_Z2_HBPP14_INIT_GEN2_READY)) {
+		dev_dbg(&z2->spidev->dev, "HBPP14 init complete (%s)\n",
+			init_kind == APPLE_Z2_HBPP14_INIT_GEN1_READY ?
+			"GEN1" : "GEN2");
 		error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_BOOT_IRQ,
 						  APPLE_Z2_STATE_HBPP_READY);
 		if (error)
