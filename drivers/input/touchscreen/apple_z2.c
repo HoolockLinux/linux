@@ -43,7 +43,6 @@
 #define APPLE_Z2_J172_FLOAT_FORMAT        BIT(1)
 #define APPLE_Z2_REPORT_SURFACE           0xd9
 #define APPLE_Z2_SURFACE_DESCRIPTOR_SIZE  16
-#define APPLE_Z2_CMD_DEVICE_INFO         0xE2
 #define APPLE_Z2_CMD_REPORT_INFO         0xE3
 #define APPLE_Z2_CMD_CTRL_WRITE_SHORT    0xE4
 #define APPLE_Z2_CMD_CTRL_READ_SHORT     0xE6
@@ -56,8 +55,10 @@
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
 #define APPLE_Z2_HBPP_CMD_BLOB           0x3001
 #define APPLE_Z2_FW_MAGIC                0x5746325A
+#define APPLE_Z2_FW_VERSION_1            1
 #define APPLE_Z2_RX_BUF_SIZE             4000
 #define APPLE_Z2_D111_CAL_SIZE           0x400
+#define APPLE_Z2_MAX_FW_DELAY_MS         5000
 #define LOAD_COMMAND_INIT_PAYLOAD        0
 #define LOAD_COMMAND_SEND_BLOB           1
 #define LOAD_COMMAND_SEND_CALIBRATION    2
@@ -88,7 +89,6 @@ enum apple_z2_protocol_state {
 	APPLE_Z2_STATE_BOOT_IRQ,
 	APPLE_Z2_STATE_HBPP_READY,
 	APPLE_Z2_STATE_FIRMWARE_READY,
-	APPLE_Z2_STATE_DEVICE_INFO,
 	APPLE_Z2_STATE_RUNTIME,
 	APPLE_Z2_STATE_REPORTS_READY,
 };
@@ -129,8 +129,10 @@ struct apple_z2 {
 	bool booted;
 	bool clk_enabled;
 	bool platform_powered;
+	bool irq_enabled;
 	bool upload_irq_masked;
 	bool runtime_frame_valid;
+	bool first_runtime_packet;
 	bool surface_descriptor_valid;
 	bool j172_sync_pinctrl_active;
 	bool hv_enabled;
@@ -141,6 +143,7 @@ struct apple_z2 {
 	unsigned int z2_inter_packet_delay_us;
 	unsigned int z2_cs_delay_us;
 	unsigned int boot_timeout_ms;
+	unsigned int firmware_settle_delay_ms;
 	s16 sensor_max_x;
 	s16 sensor_min_x;
 	s16 sensor_max_y;
@@ -172,6 +175,16 @@ static bool apple_z2_is_d111(const struct apple_z2 *z2)
 static bool apple_z2_is_iphone7_plus(const struct apple_z2 *z2)
 {
 	return apple_z2_is_d11(z2) || apple_z2_is_d111(z2);
+}
+
+static bool apple_z2_is_mobile(const struct apple_z2 *z2)
+{
+	return apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2);
+}
+
+static bool apple_z2_uses_firmware_settle(const struct apple_z2 *z2)
+{
+	return z2->firmware_settle_delay_ms;
 }
 
 struct apple_z2_finger {
@@ -223,6 +236,36 @@ static void apple_z2_apply_z2_delays(struct apple_z2 *z2);
 static void apple_z2_post_z2_xfer_delay(struct apple_z2 *z2);
 static void apple_z2_set_gpio(struct gpio_desc *gpio, int value);
 static void apple_z2_z2_checksum(u8 *cmd, unsigned int len);
+
+/* Boot, shutdown and firmware upload share a single IRQ enable reference. */
+static void apple_z2_enable_irq(struct apple_z2 *z2)
+{
+	if (!z2->irq_enabled) {
+		z2->irq_enabled = true;
+		enable_irq(z2->spidev->irq);
+	}
+}
+
+static void apple_z2_disable_irq(struct apple_z2 *z2)
+{
+	if (z2->irq_enabled) {
+		disable_irq(z2->spidev->irq);
+		z2->irq_enabled = false;
+	}
+}
+
+static void apple_z2_release_touches(struct apple_z2 *z2)
+{
+	struct input_dev *input = z2->input_dev;
+	unsigned int slot;
+
+	for (slot = 0; slot < input->mt->num_slots; slot++) {
+		input_mt_slot(input, slot);
+		input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
+	}
+	input_mt_sync_frame(input);
+	input_sync(input);
+}
 
 static bool apple_z2_float_to_integer(const u8 *raw, s64 *value)
 {
@@ -347,33 +390,35 @@ static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 
 	contact = msg + contact_offset;
 	for (i = 0; i < nfingers; i++, contact += APPLE_Z2_J172_CONTACT_SIZE) {
+		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
+			 contact[1] == APPLE_Z2_TOUCH_MOVED;
+		if (active) {
+			coords_valid = apple_z2_scale_j172_coord(contact + 4,
+							 z2->sensor_max_x,
+							 z2->sensor_min_x,
+							 z2->props.max_x, &x);
+			if (coords_valid)
+				coords_valid = apple_z2_scale_j172_coord(contact + 8,
+								 z2->sensor_max_y,
+								 z2->sensor_min_y,
+								 z2->props.max_y, &y);
+			if (!coords_valid) {
+				dev_warn_ratelimited(&z2->spidev->dev,
+						     "invalid J172 touch coordinates\n");
+				continue;
+			}
+		}
+
 		slot = input_mt_get_slot_by_key(z2->input_dev, contact[0]);
 		if (slot < 0) {
 			dev_warn(&z2->spidev->dev,
 				 "unable to get slot for J172 finger\n");
 			continue;
 		}
-
-		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
-			 contact[1] == APPLE_Z2_TOUCH_MOVED;
 		input_mt_slot(z2->input_dev, slot);
-		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER, active))
+		input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER, active);
+		if (!active)
 			continue;
-
-		coords_valid = apple_z2_scale_j172_coord(contact + 4,
-							 z2->sensor_max_x,
-							 z2->sensor_min_x,
-							 z2->props.max_x, &x);
-		if (coords_valid)
-			coords_valid = apple_z2_scale_j172_coord(contact + 8,
-								 z2->sensor_max_y,
-								 z2->sensor_min_y,
-								 z2->props.max_y, &y);
-		if (!coords_valid) {
-			dev_warn_ratelimited(&z2->spidev->dev,
-					     "invalid J172 touch coordinates\n");
-			continue;
-		}
 
 		touchscreen_report_pos(z2->input_dev, &z2->props, x,
 				       z2->props.max_y - y, true);
@@ -398,8 +443,13 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 	int slot_valid;
 	struct apple_z2_finger *fingers;
 
-	if (msg_len >= APPLE_Z2_J172_HEADER_SIZE &&
-	    msg[0] == APPLE_Z2_HID_REPORT_ID && msg[3] == 4) {
+	if (apple_z2_is_j172(z2) ||
+	    (msg_len >= APPLE_Z2_J172_HEADER_SIZE &&
+	     msg[0] == APPLE_Z2_HID_REPORT_ID && msg[3] == 4)) {
+		/* Only the verified iPad format is safe to decode. */
+		if (msg_len < APPLE_Z2_J172_HEADER_SIZE ||
+		    msg[0] != APPLE_Z2_HID_REPORT_ID || msg[3] != 4)
+			return;
 		apple_z2_parse_j172_touches(z2, msg, msg_len);
 		return;
 	}
@@ -487,6 +537,9 @@ static void apple_z2_dispatch_frame(struct apple_z2 *z2, const u8 *payload,
 	if (apple_z2_is_iphone7_plus(z2)) {
 		if (payload_len < APPLE_Z2_FINGERS_OFFSET)
 			return;
+		if (apple_z2_is_d11(z2) &&
+		    payload[0] == APPLE_Z2_D11_STATUS_REPORT)
+			return;
 
 		/*
 		 * D111 hardware traces identify 0x44 as its touch report.  No D11
@@ -552,6 +605,7 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 {
 	struct spi_transfer xfer = { };
 	bool strict_counter;
+	bool first_packet = z2->first_runtime_packet;
 	int error;
 	size_t pkt_len;
 	size_t wire_len;
@@ -574,8 +628,14 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 		return error;
 	apple_z2_post_z2_xfer_delay(z2);
 
-	if (z2->rx_buf[0] != APPLE_Z2_REPLY_INTERRUPT_DATA)
+	if (z2->rx_buf[0] != APPLE_Z2_REPLY_INTERRUPT_DATA) {
+		if (first_packet)
+			dev_err(&z2->spidev->dev,
+				"invalid first runtime header: %*ph\n",
+				APPLE_Z2_CMD_SIZE, z2->rx_buf);
+		z2->first_runtime_packet = false;
 		return 0;
+	}
 
 	pkt_len = (get_unaligned_le16(z2->rx_buf + 1) + 8) & 0xfffffffc;
 	if (pkt_len > APPLE_Z2_RX_BUF_SIZE) {
@@ -598,8 +658,7 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	}
 	if (error)
 		return error;
-	if (apple_z2_is_iphone7_plus(z2))
-		apple_z2_post_z2_xfer_delay(z2);
+	apple_z2_post_z2_xfer_delay(z2);
 
 	/* D11 touch reports do not follow the requested alternating tag. */
 	strict_counter = !apple_z2_is_d11(z2) ||
@@ -608,10 +667,21 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	z2->runtime_frame_valid =
 		apple_z2_gen2_packet_valid(z2->rx_buf, pkt_len, counter,
 					   strict_counter);
-	if (!z2->runtime_frame_valid)
+	if (!z2->runtime_frame_valid) {
+		if (first_packet)
+			dev_err(&z2->spidev->dev,
+				"invalid first runtime packet: %*ph\n",
+				(int)min_t(size_t, pkt_len, 16), z2->rx_buf);
+		z2->first_runtime_packet = false;
 		return 0;
+	}
 
 	payload_len = get_unaligned_le16(z2->rx_buf + 2);
+	if (first_packet)
+		dev_info(&z2->spidev->dev,
+			 "first runtime packet ready: payload=%u bytes\n",
+			 payload_len);
+	z2->first_runtime_packet = false;
 	apple_z2_dispatch_frame(z2, z2->rx_buf + 5, payload_len - 2);
 	z2->index_parity = !z2->index_parity;
 
@@ -623,6 +693,7 @@ static void apple_z2_reset_protocol(struct apple_z2 *z2)
 	z2->protocol_state = APPLE_Z2_STATE_OFF;
 	z2->index_parity = 0;
 	z2->runtime_frame_valid = false;
+	z2->first_runtime_packet = true;
 	z2->surface_descriptor_valid = false;
 }
 
@@ -683,12 +754,9 @@ static void apple_z2_apply_z2_delays(struct apple_z2 *z2)
 	unsigned int inactive_us = apple_z2_is_j172(z2) ? 10 :
 				  z2->z2_inter_packet_delay_us;
 
-	if (cs_delay_us) {
-		apple_z2_set_spi_delay(&z2->spidev->cs_setup, cs_delay_us);
-		apple_z2_set_spi_delay(&z2->spidev->cs_hold, cs_delay_us);
-	}
-	if (inactive_us)
-		apple_z2_set_spi_delay(&z2->spidev->cs_inactive, inactive_us);
+	apple_z2_set_spi_delay(&z2->spidev->cs_setup, cs_delay_us);
+	apple_z2_set_spi_delay(&z2->spidev->cs_hold, cs_delay_us);
+	apple_z2_set_spi_delay(&z2->spidev->cs_inactive, inactive_us);
 }
 
 static void apple_z2_post_z2_xfer_delay(struct apple_z2 *z2)
@@ -775,45 +843,6 @@ static int apple_z2_z2_cmd_locked(struct apple_z2 *z2, u8 cmd, u8 report,
 	return apple_z2_z2_cmd_locked_delay(z2, cmd, report, tag, true);
 }
 
-static int apple_z2_read_device_info_locked(struct apple_z2 *z2)
-{
-	u16 max_packet_size;
-	u8 interface_version;
-	u8 platform_id;
-	int error;
-
-	error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_WAKE, 0,
-					     "device-info-wake", false);
-	if (error)
-		return error;
-	usleep_range(2000, 2100);
-
-	error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_DEVICE_INFO, 0,
-					     "device-info", false);
-	if (error)
-		return error;
-	apple_z2_post_z2_xfer_delay(z2);
-
-	error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_LAST, 0,
-					     "device-info-last", false);
-	if (error)
-		return error;
-
-	if (z2->rx_buf[0] != APPLE_Z2_CMD_DEVICE_INFO ||
-	    !apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE))
-		return -EPROTO;
-
-	platform_id = z2->rx_buf[1];
-	interface_version = z2->rx_buf[2];
-	max_packet_size = get_unaligned_le16(z2->rx_buf + 3);
-
-	dev_dbg(&z2->spidev->dev,
-		"device info: platform=%u interface=%u max-packet=%u\n",
-		 platform_id, interface_version, max_packet_size);
-	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_FIRMWARE_READY,
-					 APPLE_Z2_STATE_DEVICE_INFO);
-}
-
 static int apple_z2_write_report_locked(struct apple_z2 *z2, u8 report,
 					const u8 *data, u8 len,
 					const char *tag)
@@ -876,8 +905,12 @@ static int apple_z2_read_report_info_locked(struct apple_z2 *z2, u8 report,
 
 	if (z2->rx_buf[0] != APPLE_Z2_CMD_REPORT_INFO ||
 	    z2->rx_buf[1] != report ||
-	    !apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE))
+	    !apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE)) {
+		dev_err(&z2->spidev->dev,
+			"%s invalid report-info reply: %*ph\n", tag,
+			APPLE_Z2_CMD_SIZE, z2->rx_buf);
 		return -EPROTO;
+	}
 
 	*status = z2->rx_buf[2];
 	*len = get_unaligned_le16(z2->rx_buf + 3);
@@ -926,8 +959,11 @@ static int apple_z2_read_report_locked(struct apple_z2 *z2, u8 report,
 	xfer.len = data_len;
 	apple_z2_apply_z2_delays(z2);
 	error = spi_sync_transfer(z2->spidev, &xfer, 1);
-	if (error)
+	if (error) {
+		dev_err(&z2->spidev->dev,
+			"%s data transfer failed: %d\n", tag, error);
 		return error;
+	}
 	apple_z2_post_z2_xfer_delay(z2);
 	dev_dbg(&z2->spidev->dev, "%s long read len=%u\n", tag, data_len);
 
@@ -951,8 +987,12 @@ static int apple_z2_store_surface_descriptor(struct apple_z2 *z2, u16 len)
 	if (len != APPLE_Z2_SURFACE_DESCRIPTOR_SIZE ||
 	    z2->rx_buf[0] != APPLE_Z2_CMD_CTRL_READ_LONG ||
 	    z2->rx_buf[1] != APPLE_Z2_REPORT_SURFACE || z2->rx_buf[2] ||
-	    !apple_z2_z2_checksum_valid(z2->rx_buf, len + 5))
+	    !apple_z2_z2_checksum_valid(z2->rx_buf, len + 5)) {
+		dev_err(&z2->spidev->dev,
+			"invalid D9 surface descriptor: %*ph\n",
+			(int)min_t(unsigned int, len + 5, 21), z2->rx_buf);
 		return -EPROTO;
+	}
 
 	width = get_unaligned_le32(descriptor);
 	height = get_unaligned_le32(descriptor + 4);
@@ -960,8 +1000,12 @@ static int apple_z2_store_surface_descriptor(struct apple_z2 *z2, u16 len)
 	max_x = (s16)get_unaligned_le16(descriptor + 12);
 	min_y = (s16)get_unaligned_le16(descriptor + 10);
 	max_y = (s16)get_unaligned_le16(descriptor + 14);
-	if (!width || !height || max_x <= min_x || max_y <= min_y)
+	if (!width || !height || max_x <= min_x || max_y <= min_y) {
+		dev_err(&z2->spidev->dev,
+			"invalid D9 geometry: %ux%u x=%d..%d y=%d..%d\n",
+			width, height, min_x, max_x, min_y, max_y);
 		return -EPROTO;
+	}
 
 	z2->sensor_max_x = max_x;
 	z2->sensor_min_x = min_x;
@@ -973,6 +1017,8 @@ static int apple_z2_store_surface_descriptor(struct apple_z2 *z2, u16 len)
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_X) + 1;
 	y_pixels = input_abs_get_max(z2->input_dev, ABS_MT_POSITION_Y) -
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_Y) + 1;
+	if (z2->props.swap_x_y)
+		swap(width, height);
 	x_res = max(DIV_ROUND_CLOSEST(x_pixels * 100, width), 1U);
 	y_res = max(DIV_ROUND_CLOSEST(y_pixels * 100, height), 1U);
 	input_abs_set_res(z2->input_dev, ABS_MT_POSITION_X, x_res);
@@ -1025,8 +1071,8 @@ static int apple_z2_iphone7_plus_init_locked(struct apple_z2 *z2)
 	if (error)
 		return error;
 
-	dev_dbg(&z2->spidev->dev,
-		"iPhone 7 Plus report initialization complete\n");
+	dev_info(&z2->spidev->dev,
+		 "iPhone 7 Plus report initialization complete\n");
 
 	return 0;
 }
@@ -1040,12 +1086,24 @@ static int apple_z2_j172_init_reads_locked(struct apple_z2 *z2)
 	unsigned int i;
 	int error;
 
+	error = apple_z2_z2_cmd_locked(z2, APPLE_Z2_CMD_WAKE, 0,
+				       "j172-initial-wake");
+	if (error)
+		return error;
+	dev_info(&z2->spidev->dev, "J172 WAKE completed: %*ph\n",
+		 APPLE_Z2_CMD_SIZE, z2->rx_buf);
+	usleep_range(1000, 1100);
+
 	error = apple_z2_read_report_info_locked(z2, APPLE_Z2_REPORT_SURFACE,
 						 &status, &surface_len, "d9");
 	if (error)
 		return error;
-	if (status || surface_len != APPLE_Z2_SURFACE_DESCRIPTOR_SIZE)
+	if (status || surface_len != APPLE_Z2_SURFACE_DESCRIPTOR_SIZE) {
+		dev_err(&z2->spidev->dev,
+			"invalid D9 report info: status=%u len=%u\n",
+			status, surface_len);
 		return -EPROTO;
+	}
 
 	error = apple_z2_read_report_locked(z2, APPLE_Z2_REPORT_SURFACE,
 					    surface_len, "d9-read");
@@ -1054,6 +1112,7 @@ static int apple_z2_j172_init_reads_locked(struct apple_z2 *z2)
 	error = apple_z2_store_surface_descriptor(z2, surface_len);
 	if (error)
 		return error;
+	dev_info(&z2->spidev->dev, "J172 D9 surface descriptor ready\n");
 
 	error = apple_z2_read_report_info_locked(z2, 0xdb, &status, &db_len,
 						 "db");
@@ -1145,7 +1204,7 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 	if (status != 2 || len)
 		return -EPROTO;
 
-	dev_dbg(&z2->spidev->dev, "J172 report initialization complete\n");
+	dev_info(&z2->spidev->dev, "J172 report initialization complete\n");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
 					 APPLE_Z2_STATE_REPORTS_READY);
 }
@@ -1399,16 +1458,20 @@ static int apple_z2_iphone7_plus_power_on(struct apple_z2 *z2)
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 
 	if (z2->requires_supplies) {
-		error = regulator_enable(z2->hv_supply);
-		if (error)
-			return error;
-		z2->hv_enabled = true;
+		if (!z2->hv_enabled) {
+			error = regulator_enable(z2->hv_supply);
+			if (error)
+				goto err_power_off;
+			z2->hv_enabled = true;
+		}
 		usleep_range(2000, 5000);
 
-		error = regulator_enable(z2->core_supply);
-		if (error)
-			goto err_power_off;
-		z2->core_enabled = true;
+		if (!z2->core_enabled) {
+			error = regulator_enable(z2->core_supply);
+			if (error)
+				goto err_power_off;
+			z2->core_enabled = true;
+		}
 		usleep_range(2000, 5000);
 	}
 
@@ -1487,6 +1550,21 @@ static const char *apple_z2_calibration_property(u32 provider)
 	}
 }
 
+static int apple_z2_calibration_size(int cal_size, u32 max_size,
+				     size_t *padded_size)
+{
+	if (cal_size <= 0)
+		return cal_size ?: -EINVAL;
+	if (cal_size > max_size)
+		return -E2BIG;
+
+	*padded_size = round_up((size_t)cal_size, sizeof(__le32));
+	if (*padded_size / sizeof(__le32) > U16_MAX)
+		return -E2BIG;
+
+	return 0;
+}
+
 static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 					 const char *property, u32 address,
 					 u32 max_size, size_t *size,
@@ -1506,12 +1584,9 @@ static const u8 *apple_z2_build_cal_blob(struct apple_z2 *z2,
 		return required ? ERR_PTR(-ENOENT) : NULL;
 
 	cal_size = device_property_count_u8(&z2->spidev->dev, property);
-	if (cal_size <= 0)
-		return ERR_PTR(cal_size ?: -EINVAL);
-	if (cal_size > max_size)
-		return ERR_PTR(-E2BIG);
-
-	padded_size = round_up((size_t)cal_size, sizeof(__le32));
+	error = apple_z2_calibration_size(cal_size, max_size, &padded_size);
+	if (error)
+		return ERR_PTR(error);
 	blob_size = sizeof(struct apple_z2_hbpp_blob_hdr) + padded_size +
 		    sizeof(__le32);
 	u8 *blob_data __free(kfree) = kzalloc(blob_size, GFP_KERNEL);
@@ -1562,15 +1637,10 @@ static const u8 *apple_z2_build_hbpp14_cal(struct apple_z2 *z2,
 		return ERR_PTR(-ENOENT);
 
 	cal_size = device_property_count_u8(&z2->spidev->dev, property);
-	if (cal_size <= 0)
-		return ERR_PTR(cal_size ?: -EINVAL);
-	if (cal_size > max_size)
-		return ERR_PTR(-E2BIG);
-
-	padded_size = round_up((size_t)cal_size, sizeof(__le32));
+	error = apple_z2_calibration_size(cal_size, max_size, &padded_size);
+	if (error)
+		return ERR_PTR(error);
 	words = padded_size / sizeof(__le32);
-	if (words > U16_MAX)
-		return ERR_PTR(-E2BIG);
 	blob_size = 12 + padded_size + sizeof(__le32);
 	u8 *blob_data __free(kfree) = kzalloc(blob_size, GFP_KERNEL);
 	if (!blob_data)
@@ -1690,6 +1760,18 @@ static int apple_z2_sync_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	return spi_sync(z2->spidev, &msg);
 }
 
+static void apple_z2_prepare_firmware_irq(struct apple_z2 *z2,
+					 bool defer_irq_wait)
+{
+	reinit_completion(&z2->boot_irq);
+	/* The final boot write may raise the ready edge before it returns. */
+	if (defer_irq_wait && !apple_z2_uses_firmware_settle(z2) &&
+	    z2->upload_irq_masked) {
+		z2->upload_irq_masked = false;
+		apple_z2_enable_irq(z2);
+	}
+}
+
 static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 				       u32 size, bool init, bool last_init,
 				       bool defer_irq_wait)
@@ -1699,7 +1781,7 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 		.len = 2,
 		.bits_per_word = 8,
 	};
-	bool mobile = apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2);
+	bool mobile = apple_z2_is_mobile(z2);
 	bool mobile_init = mobile && init;
 	enum apple_z2_hbpp14_init_kind init_kind = mobile_init ?
 		apple_z2_hbpp14_init_command(data, size) :
@@ -1729,12 +1811,7 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	} else {
 		apple_z2_avoid_short_dma(z2, &ack_xfer);
 	}
-	reinit_completion(&z2->boot_irq);
-	/* The final boot write may raise the ready edge before it returns. */
-	if (defer_irq_wait && z2->upload_irq_masked) {
-		z2->upload_irq_masked = false;
-		enable_irq(z2->spidev->irq);
-	}
+	apple_z2_prepare_firmware_irq(z2, defer_irq_wait);
 	error = apple_z2_sync_firmware_blob(z2, data, size, bits_per_word,
 					    mobile);
 	if (error)
@@ -1766,25 +1843,19 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 			return error;
 	}
 
-	if (!defer_irq_wait)
+	if (!apple_z2_uses_firmware_settle(z2) && !defer_irq_wait)
 		wait_for_completion_timeout(&z2->boot_irq,
 					    msecs_to_jiffies(20));
 
 	return 0;
 }
 
-static int apple_z2_send_firmware_raw_xfer(struct apple_z2 *z2,
-					   const u8 *data, u32 size)
+static int apple_z2_validate_raw_xfer(const u8 *data, u32 size)
 {
-	struct spi_transfer xfer = { };
-	const u8 *logical_tx;
-	u32 tx_len, rx_len, flags, xfer_len;
-	unsigned int i;
-	int error;
+	u32 tx_len, rx_len, flags;
 
 	if (size < 3 * sizeof(__le32))
 		return -EINVAL;
-
 	tx_len = get_unaligned_le32(data);
 	rx_len = get_unaligned_le32(data + sizeof(__le32));
 	flags = get_unaligned_le32(data + 2 * sizeof(__le32));
@@ -1792,13 +1863,30 @@ static int apple_z2_send_firmware_raw_xfer(struct apple_z2 *z2,
 	    rx_len > APPLE_Z2_RAW_XFER_MAX_SIZE ||
 	    flags & ~APPLE_Z2_RAW_XFER_RX_BIT_REVERSE ||
 	    size != 3 * sizeof(__le32) + tx_len ||
-	    (!tx_len && !rx_len))
+	    (!tx_len && !rx_len) || (tx_len && rx_len && tx_len != rx_len))
 		return -EINVAL;
 
+	return 0;
+}
+
+static int apple_z2_send_firmware_raw_xfer(struct apple_z2 *z2,
+					   const u8 *data, u32 size,
+					   bool defer_irq_wait)
+{
+	struct spi_transfer xfer = { };
+	const u8 *logical_tx;
+	u32 tx_len, rx_len, flags, xfer_len;
+	unsigned int i;
+	int error;
+
+	error = apple_z2_validate_raw_xfer(data, size);
+	if (error)
+		return error;
+
+	tx_len = get_unaligned_le32(data);
+	rx_len = get_unaligned_le32(data + sizeof(__le32));
+	flags = get_unaligned_le32(data + 2 * sizeof(__le32));
 	xfer_len = max(tx_len, rx_len);
-	if ((tx_len && tx_len != xfer_len) ||
-	    (rx_len && rx_len != xfer_len))
-		return -EINVAL;
 
 	logical_tx = data + 3 * sizeof(__le32);
 	if (tx_len)
@@ -1810,6 +1898,7 @@ static int apple_z2_send_firmware_raw_xfer(struct apple_z2 *z2,
 	xfer.len = xfer_len;
 	xfer.bits_per_word = 8;
 	apple_z2_avoid_short_dma(z2, &xfer);
+	apple_z2_prepare_firmware_irq(z2, defer_irq_wait);
 
 	error = spi_sync_transfer(z2->spidev, &xfer, 1);
 	if (error)
@@ -1852,13 +1941,73 @@ static int apple_z2_wait_ready_irq(struct apple_z2 *z2, u32 timeout_ms)
 	if (!apple_z2_is_j172(z2) && !apple_z2_is_iphone7_plus(z2))
 		return 0;
 
+	apple_z2_disable_irq(z2);
+	z2->upload_irq_masked = true;
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_HBPP_READY,
 					 APPLE_Z2_STATE_FIRMWARE_READY);
+}
+
+static int apple_z2_settle_firmware(struct apple_z2 *z2)
+{
+	int error;
+
+	msleep(z2->firmware_settle_delay_ms);
+	dev_info(&z2->spidev->dev,
+		 "firmware settled after %u ms\n",
+		 z2->firmware_settle_delay_ms);
+	if (!apple_z2_is_mobile(z2))
+		return 0;
+
+	error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_HBPP_READY,
+					  APPLE_Z2_STATE_FIRMWARE_READY);
+	if (error)
+		dev_err(&z2->spidev->dev,
+			"invalid protocol state after firmware settle\n");
+
+	return error;
+}
+
+static void apple_z2_enable_runtime_irq(struct apple_z2 *z2)
+{
+	z2->booted = true;
+	if (z2->upload_irq_masked) {
+		z2->upload_irq_masked = false;
+		apple_z2_enable_irq(z2);
+	}
+	dev_info(&z2->spidev->dev, "runtime IRQ enabled\n");
 }
 
 static u32 apple_z2_fw_config_word(const u8 *data, unsigned int word)
 {
 	return get_unaligned_le32(data + word * sizeof(__le32));
+}
+
+static int apple_z2_validate_fw_config(const struct apple_z2 *z2,
+				       const u8 *data, size_t size)
+{
+	u32 valid;
+
+	if (size < APPLE_Z2_FW_CONFIG_WORDS * sizeof(__le32))
+		return -EINVAL;
+
+	/* Bound software sleeps, including their additional scheduling slack. */
+	valid = apple_z2_fw_config_word(data, 0);
+	if (((valid & APPLE_Z2_FW_CONFIG_MIN_DMA) &&
+	     apple_z2_is_iphone7_plus(z2) &&
+	     apple_z2_fw_config_word(data, 1) > APPLE_Z2_RX_BUF_SIZE) ||
+	    ((valid & APPLE_Z2_FW_CONFIG_Z2_DELAY) &&
+	     apple_z2_fw_config_word(data, 2) > APPLE_Z2_MAX_FW_DELAY_MS * 1000U) ||
+	    ((valid & APPLE_Z2_FW_CONFIG_CS_DELAY) &&
+	     apple_z2_fw_config_word(data, 3) > APPLE_Z2_MAX_FW_DELAY_MS * 1000U) ||
+	    ((valid & APPLE_Z2_FW_CONFIG_CPHA) &&
+	     apple_z2_fw_config_word(data, 4) > 1) ||
+	    ((valid & APPLE_Z2_FW_CONFIG_CPOL) &&
+	     apple_z2_fw_config_word(data, 5) > 1) ||
+	    ((valid & APPLE_Z2_FW_CONFIG_BOOT_TIMEOUT) &&
+	     apple_z2_fw_config_word(data, 9) > APPLE_Z2_MAX_FW_DELAY_MS))
+		return -EINVAL;
+
+	return 0;
 }
 
 static int apple_z2_apply_fw_config(struct apple_z2 *z2, const u8 *data,
@@ -1869,8 +2018,9 @@ static int apple_z2_apply_fw_config(struct apple_z2 *z2, const u8 *data,
 	u32 mode = spi->mode;
 	int error;
 
-	if (size < APPLE_Z2_FW_CONFIG_WORDS * sizeof(__le32))
-		return -EINVAL;
+	error = apple_z2_validate_fw_config(z2, data, size);
+	if (error)
+		return error;
 
 	valid = apple_z2_fw_config_word(data, 0);
 	min_dma = apple_z2_fw_config_word(data, 1);
@@ -1931,17 +2081,130 @@ static int apple_z2_apply_fw_config(struct apple_z2 *z2, const u8 *data,
 	return 0;
 }
 
+struct apple_z2_fw_record {
+	u32 command;
+	u32 size;
+	const u8 *data;
+	size_t next;
+};
+
+static int apple_z2_fw_next_record(const struct firmware *fw, size_t offset,
+				   struct apple_z2_fw_record *record)
+{
+	size_t payload_size;
+
+	if (offset > fw->size || fw->size - offset < 2 * sizeof(__le32))
+		return -EINVAL;
+	record->command = get_unaligned_le32(fw->data + offset);
+	record->size = get_unaligned_le32(fw->data + offset + sizeof(__le32));
+	offset += 2 * sizeof(__le32);
+	record->data = fw->data + offset;
+	/* The legacy calibration record stores an address, not a length. */
+	payload_size = record->command == LOAD_COMMAND_SEND_CALIBRATION ? 0 :
+		       record->size;
+	if (payload_size > fw->size - offset)
+		return -EINVAL;
+	payload_size = round_up(payload_size, sizeof(__le32));
+	if (payload_size > fw->size - offset)
+		return -EINVAL;
+	record->next = offset + payload_size;
+
+	return 0;
+}
+
+/* Validate the complete container before changing the controller state. */
+static int apple_z2_validate_firmware(const struct apple_z2 *z2,
+				      const struct firmware *fw)
+{
+	struct apple_z2_fw_record record;
+	size_t offset = sizeof(struct apple_z2_fw_hdr);
+	u32 last_command = U32_MAX;
+	bool have_ready_init = false;
+	bool have_config = false;
+	int error;
+
+	if (fw->size < offset ||
+	    get_unaligned_le32(fw->data) != APPLE_Z2_FW_MAGIC ||
+	    get_unaligned_le32(fw->data + sizeof(__le32)) != APPLE_Z2_FW_VERSION_1)
+		return -EINVAL;
+
+	while (offset < fw->size) {
+		error = apple_z2_fw_next_record(fw, offset, &record);
+		if (error)
+			return error;
+		switch (record.command) {
+		case LOAD_COMMAND_INIT_PAYLOAD:
+			if (apple_z2_is_mobile(z2)) {
+				enum apple_z2_hbpp14_init_kind kind;
+
+				kind = apple_z2_hbpp14_init_command(record.data,
+							  record.size);
+				if (kind == APPLE_Z2_HBPP14_INIT_INVALID)
+					return -EINVAL;
+				if (kind != APPLE_Z2_HBPP14_INIT_GEN1_SYNC)
+					have_ready_init = true;
+			}
+			fallthrough;
+		case LOAD_COMMAND_SEND_BLOB:
+			if (!record.size)
+				return -EINVAL;
+			break;
+		case LOAD_COMMAND_SEND_CALIBRATION:
+			break;
+		case LOAD_COMMAND_SEND_CALIBRATION_V2:
+			if (!apple_z2_is_mobile(z2) ||
+			    record.size != sizeof(struct apple_z2_fw_calibration) ||
+			    !get_unaligned_le32(record.data + sizeof(__le32)) ||
+			    !apple_z2_calibration_property(get_unaligned_le32(
+							 record.data + 2 * sizeof(__le32))))
+				return -EINVAL;
+			break;
+		case LOAD_COMMAND_RAW_XFER:
+			error = apple_z2_validate_raw_xfer(record.data, record.size);
+			if (error)
+				return error;
+			break;
+		case LOAD_COMMAND_SET_CONFIG:
+			error = apple_z2_validate_fw_config(z2, record.data, record.size);
+			if (error)
+				return error;
+			have_config = true;
+			break;
+		case LOAD_COMMAND_WAIT_IRQ:
+			if (record.size != sizeof(__le32) ||
+			    !get_unaligned_le32(record.data) ||
+			    get_unaligned_le32(record.data) > APPLE_Z2_MAX_FW_DELAY_MS ||
+			    ((apple_z2_is_mobile(z2) || apple_z2_uses_firmware_settle(z2)) &&
+			     record.next != fw->size))
+				return -EINVAL;
+			break;
+		default:
+			return -EINVAL;
+		}
+		last_command = record.command;
+		offset = record.next;
+	}
+
+	if (last_command == U32_MAX ||
+	    (apple_z2_is_mobile(z2) && (!have_ready_init || !have_config)) ||
+	    ((apple_z2_is_mobile(z2) || apple_z2_uses_firmware_settle(z2)) &&
+	     last_command != LOAD_COMMAND_WAIT_IRQ))
+		return -EINVAL;
+
+	return 0;
+}
+
 static int apple_z2_upload_firmware(struct apple_z2 *z2)
 {
-	const struct apple_z2_fw_hdr *fw_hdr;
 	const struct firmware *fw __free(firmware) = NULL;
-	size_t fw_idx = sizeof(*fw_hdr);
-	size_t next_idx;
+	struct apple_z2_fw_record record, next_record;
+	size_t fw_idx = sizeof(struct apple_z2_fw_hdr);
 	size_t size;
 	u32 load_cmd;
 	u32 address;
 	u32 timeout_ms;
 	bool defer_irq_wait;
+	bool firmware_settled = false;
 	bool init;
 	int error;
 
@@ -1949,68 +2212,53 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	if (error)
 		return dev_err_probe(&z2->spidev->dev, error,
 				     "unable to load firmware\n");
-	if (fw->size < sizeof(*fw_hdr))
-		return -EINVAL;
-
-	fw_hdr = (const struct apple_z2_fw_hdr *)fw->data;
-	if (le32_to_cpu(fw_hdr->magic) != APPLE_Z2_FW_MAGIC ||
-	    le32_to_cpu(fw_hdr->version) != 1)
+	error = apple_z2_validate_firmware(z2, fw);
+	if (error)
 		return dev_err_probe(&z2->spidev->dev, -EINVAL,
-				     "invalid firmware header\n");
+				     "invalid firmware container\n");
 
 	while (fw_idx < fw->size) {
-		if (fw->size - fw_idx < 2 * sizeof(__le32))
-			return -EINVAL;
-
-		load_cmd = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
-		size = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
+		error = apple_z2_fw_next_record(fw, fw_idx, &record);
+		if (error)
+			return error;
+		load_cmd = record.command;
+		size = record.size;
+		fw_idx = record.next;
+		defer_irq_wait = false;
+		if (fw_idx < fw->size) {
+			error = apple_z2_fw_next_record(fw, fw_idx, &next_record);
+			if (error)
+				return error;
+			defer_irq_wait = next_record.command == LOAD_COMMAND_WAIT_IRQ;
+		}
 
 		switch (load_cmd) {
 		case LOAD_COMMAND_INIT_PAYLOAD:
 		case LOAD_COMMAND_SEND_BLOB: {
-			const u8 *blob = fw->data + fw_idx;
 			bool last_init;
 
-			if (size > fw->size - fw_idx)
-				return -EINVAL;
 			init = load_cmd == LOAD_COMMAND_INIT_PAYLOAD;
-			next_idx = round_up(fw_idx + size, 4);
 			last_init = init &&
-				(next_idx > fw->size ||
-				 fw->size - next_idx < 2 * sizeof(__le32) ||
-				 get_unaligned_le32(fw->data + next_idx) !=
-					 LOAD_COMMAND_INIT_PAYLOAD);
-			defer_irq_wait = next_idx <= fw->size &&
-				fw->size - next_idx >= 2 * sizeof(__le32) &&
-				get_unaligned_le32(fw->data + next_idx) ==
-					LOAD_COMMAND_WAIT_IRQ;
-			error = apple_z2_send_firmware_blob(z2, blob, size, init,
+				(fw_idx == fw->size ||
+				 next_record.command != LOAD_COMMAND_INIT_PAYLOAD);
+			error = apple_z2_send_firmware_blob(z2, record.data, size, init,
 							    last_init,
 							    defer_irq_wait);
 			if (error)
 				return error;
-			fw_idx += size;
 			break;
 		}
 		case LOAD_COMMAND_RAW_XFER:
-			if (size > fw->size - fw_idx)
-				return -EINVAL;
 			error = apple_z2_send_firmware_raw_xfer(z2,
-								fw->data + fw_idx,
-								size);
+								record.data,
+								size, defer_irq_wait);
 			if (error)
 				return error;
-			fw_idx += size;
 			break;
 		case LOAD_COMMAND_SET_CONFIG:
-			if (size > fw->size - fw_idx)
-				return -EINVAL;
-			error = apple_z2_apply_fw_config(z2, fw->data + fw_idx, size);
+			error = apple_z2_apply_fw_config(z2, record.data, size);
 			if (error)
 				return error;
-			fw_idx += size;
 			break;
 		case LOAD_COMMAND_SEND_CALIBRATION: {
 			const u8 *data __free(kfree) = NULL;
@@ -2023,7 +2271,7 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			if (data) {
 				error = apple_z2_send_firmware_blob(z2, data, size,
 								    false, false,
-								    false);
+								    defer_irq_wait);
 				if (error)
 					return error;
 			}
@@ -2035,143 +2283,115 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 			u32 max_size;
 			u32 provider;
 
-			if (!apple_z2_is_j172(z2) &&
-			    !apple_z2_is_iphone7_plus(z2))
-				return -EINVAL;
-			if (size != sizeof(struct apple_z2_fw_calibration) ||
-			    size > fw->size - fw_idx)
-				return -EINVAL;
-			address = get_unaligned_le32(fw->data + fw_idx);
-			max_size = get_unaligned_le32(fw->data + fw_idx + sizeof(__le32));
-			provider = get_unaligned_le32(fw->data + fw_idx +
+			address = get_unaligned_le32(record.data);
+			max_size = get_unaligned_le32(record.data + sizeof(__le32));
+			provider = get_unaligned_le32(record.data +
 						      2 * sizeof(__le32));
 			property = apple_z2_calibration_property(provider);
 			if (!property || !max_size)
 				return -EINVAL;
-			fw_idx += size;
 
 			data = apple_z2_build_hbpp14_cal(z2, property, address,
 							 max_size, &size);
 			if (IS_ERR(data))
 				return PTR_ERR(data);
 			error = apple_z2_send_firmware_blob(z2, data, size,
-							    false, false, false);
+							    false, false, defer_irq_wait);
 			if (error)
 				return error;
 			break;
 		}
 		case LOAD_COMMAND_WAIT_IRQ:
-			if (size != sizeof(__le32) || size > fw->size - fw_idx)
-				return -EINVAL;
-			timeout_ms = get_unaligned_le32(fw->data + fw_idx);
-			fw_idx += size;
-			error = apple_z2_wait_ready_irq(z2, timeout_ms);
+			timeout_ms = get_unaligned_le32(record.data);
+			if (apple_z2_uses_firmware_settle(z2)) {
+				error = apple_z2_settle_firmware(z2);
+				firmware_settled = !error;
+			} else {
+				error = apple_z2_wait_ready_irq(z2, timeout_ms);
+			}
 			if (error)
 				return error;
-			if (apple_z2_is_j172(z2)) {
-				disable_irq(z2->spidev->irq);
-				error = apple_z2_read_device_info_locked(z2);
-				enable_irq(z2->spidev->irq);
-				if (error)
-					return error;
-			}
 			break;
 		default:
 			return -EINVAL;
 		}
-
-		fw_idx = round_up(fw_idx, 4);
 	}
 
+	if (apple_z2_uses_firmware_settle(z2) && !firmware_settled)
+		return dev_err_probe(&z2->spidev->dev, -EINVAL,
+				     "firmware has no terminal WAIT_IRQ marker\n");
+
 	if (apple_z2_is_iphone7_plus(z2)) {
-		msleep(50);
 		mutex_lock(&z2->io_lock);
 		error = apple_z2_iphone7_plus_init_locked(z2);
-		if (!error) {
-			z2->booted = true;
+		if (!error)
 			error = apple_z2_read_packet(z2);
-		}
 		if (!error && apple_z2_is_d11(z2) &&
 		    (!z2->runtime_frame_valid ||
 		     z2->rx_buf[5] != APPLE_Z2_D11_STATUS_REPORT))
-			error = -EPROTO;
+			error = dev_err_probe(&z2->spidev->dev, -EPROTO,
+					      "invalid initial iPhone status packet: %*ph\n",
+					      16, z2->rx_buf);
 		if (!error && apple_z2_is_d11(z2))
 			error = apple_z2_enable_d11_reports_locked(z2);
+		mutex_unlock(&z2->io_lock);
+		if (error)
+			return error;
+		apple_z2_enable_runtime_irq(z2);
+		return 0;
+	}
+
+	if (!apple_z2_is_j172(z2)) {
+		z2->booted = true;
+		mutex_lock(&z2->io_lock);
+		error = apple_z2_read_packet(z2);
 		mutex_unlock(&z2->io_lock);
 		return error;
 	}
 
-	z2->booted = true;
 	mutex_lock(&z2->io_lock);
-	error = apple_z2_read_packet(z2);
-	if (!error && apple_z2_is_j172(z2) && !z2->runtime_frame_valid)
-		error = -EPROTO;
-	if (!error && apple_z2_is_j172(z2))
-		error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_DEVICE_INFO,
+	error = apple_z2_j172_init_reads_locked(z2);
+	if (!error)
+		error = apple_z2_advance_protocol(z2,
+						  APPLE_Z2_STATE_FIRMWARE_READY,
 						  APPLE_Z2_STATE_RUNTIME);
-	if (!error && apple_z2_is_j172(z2))
-		error = apple_z2_j172_init_reads_locked(z2);
 	mutex_unlock(&z2->io_lock);
 	if (error)
 		return error;
-
-	if (!apple_z2_is_j172(z2))
-		return 0;
 
 	msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
 	mutex_unlock(&z2->io_lock);
-	return error;
+	if (error)
+		return error;
+
+	apple_z2_enable_runtime_irq(z2);
+	return 0;
 }
 
 static int apple_z2_apply_initial_config(struct apple_z2 *z2)
 {
-	const struct apple_z2_fw_hdr *fw_hdr;
 	const struct firmware *fw __free(firmware) = NULL;
-	size_t fw_idx = sizeof(*fw_hdr);
-	u32 load_cmd;
-	size_t size;
+	struct apple_z2_fw_record record;
+	size_t fw_idx = sizeof(struct apple_z2_fw_hdr);
 	int error;
 
 	error = request_firmware(&fw, z2->fw_name, &z2->spidev->dev);
 	if (error)
 		return error;
-	if (fw->size < sizeof(*fw_hdr))
-		return -EINVAL;
-
-	fw_hdr = (const struct apple_z2_fw_hdr *)fw->data;
-	if (le32_to_cpu(fw_hdr->magic) != APPLE_Z2_FW_MAGIC ||
-	    le32_to_cpu(fw_hdr->version) != 1)
-		return -EINVAL;
+	error = apple_z2_validate_firmware(z2, fw);
+	if (error)
+		return error;
 
 	while (fw_idx < fw->size) {
-		if (fw->size - fw_idx < 2 * sizeof(__le32))
-			return -EINVAL;
-
-		load_cmd = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
-		size = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
-
-		if (load_cmd == LOAD_COMMAND_SEND_CALIBRATION)
-			continue;
-		if (size > fw->size - fw_idx)
-			return -EINVAL;
-		if (load_cmd == LOAD_COMMAND_SEND_CALIBRATION_V2) {
-			fw_idx = round_up(fw_idx + size, 4);
-			continue;
-		}
-		if (load_cmd == LOAD_COMMAND_SET_CONFIG)
+		error = apple_z2_fw_next_record(fw, fw_idx, &record);
+		if (error)
+			return error;
+		if (record.command == LOAD_COMMAND_SET_CONFIG)
 			return apple_z2_apply_fw_config(z2,
-						fw->data + fw_idx, size);
-		if (load_cmd != LOAD_COMMAND_INIT_PAYLOAD &&
-		    load_cmd != LOAD_COMMAND_SEND_BLOB &&
-		    load_cmd != LOAD_COMMAND_RAW_XFER &&
-		    load_cmd != LOAD_COMMAND_WAIT_IRQ)
-			return -EINVAL;
-
-		fw_idx = round_up(fw_idx + size, 4);
+						record.data, record.size);
+		fw_idx = record.next;
 	}
 
 	return -EINVAL;
@@ -2219,14 +2439,13 @@ static int apple_z2_iphone7_plus_post_boot_preamble(struct apple_z2 *z2)
 
 static int apple_z2_boot(struct apple_z2 *z2)
 {
-	bool irq_enabled = false;
 	int error;
 
 	z2->booted = false;
 	apple_z2_reset_protocol(z2);
 	error = apple_z2_platform_power_on(z2);
 	if (error)
-		return error;
+		goto err_stop;
 
 	if (apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2)) {
 		error = apple_z2_apply_initial_config(z2);
@@ -2252,8 +2471,7 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	}
 
 	reinit_completion(&z2->boot_irq);
-	enable_irq(z2->spidev->irq);
-	irq_enabled = true;
+	apple_z2_enable_irq(z2);
 	if (apple_z2_is_j172(z2)) {
 		error = apple_z2_pulse_reset(z2);
 	} else if (apple_z2_is_iphone7_plus(z2)) {
@@ -2286,7 +2504,7 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	}
 
 	if (apple_z2_is_j172(z2) || apple_z2_is_iphone7_plus(z2)) {
-		disable_irq(z2->spidev->irq);
+		apple_z2_disable_irq(z2);
 		z2->upload_irq_masked = true;
 	}
 
@@ -2297,13 +2515,10 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	return 0;
 
 err_stop:
+	apple_z2_disable_irq(z2);
+	z2->upload_irq_masked = false;
 	z2->booted = false;
-	if (z2->upload_irq_masked) {
-		z2->upload_irq_masked = false;
-		enable_irq(z2->spidev->irq);
-	}
-	if (irq_enabled)
-		disable_irq(z2->spidev->irq);
+	apple_z2_release_touches(z2);
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	apple_z2_platform_power_off(z2);
 	apple_z2_reset_protocol(z2);
@@ -2393,6 +2608,19 @@ static int apple_z2_probe(struct spi_device *spi)
 		z2->bpw16_min_len = 1;
 	z2->no_init_ack = device_property_read_bool(dev,
 						    "apple,z2-no-init-ack");
+	if (device_property_present(dev,
+				    "apple,z2-firmware-settle-delay-ms")) {
+		error = device_property_read_u32(dev,
+						 "apple,z2-firmware-settle-delay-ms",
+						 &z2->firmware_settle_delay_ms);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "invalid firmware settle delay\n");
+		if (!z2->firmware_settle_delay_ms ||
+		    z2->firmware_settle_delay_ms > APPLE_Z2_MAX_FW_DELAY_MS)
+			return dev_err_probe(dev, -EINVAL,
+					     "firmware settle delay out of range\n");
+	}
 	init_completion(&z2->boot_irq);
 	mutex_init(&z2->io_lock);
 	spi_set_drvdata(spi, z2);
@@ -2515,9 +2743,11 @@ static int apple_z2_probe(struct spi_device *spi)
 
 static void apple_z2_stop(struct apple_z2 *z2)
 {
-	disable_irq(z2->spidev->irq);
-	gpiod_direction_output(z2->reset_gpio, 1);
+	apple_z2_disable_irq(z2);
+	z2->upload_irq_masked = false;
+	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	z2->booted = false;
+	apple_z2_release_touches(z2);
 	apple_z2_platform_power_off(z2);
 	apple_z2_reset_protocol(z2);
 }

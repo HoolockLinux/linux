@@ -67,6 +67,7 @@
 		spi-cs-hold-delay-ns = <10000>;
 		spi-cs-inactive-delay-ns = <10000>;
 		apple,z2-no-init-ack;
+		apple,z2-firmware-settle-delay-ms = <50>;
 		pinctrl-names = "display-sync-active";
 		pinctrl-0 = <&touch_display_sync_active>;
 		interrupts-extended = <&pinctrl_ap 104 IRQ_TYPE_EDGE_FALLING>;

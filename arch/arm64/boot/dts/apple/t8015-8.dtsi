@@ -31,6 +31,7 @@
 		spi-cpol;
 		spi-cpha;
 		apple,z2-no-init-ack;
+		apple,z2-firmware-settle-delay-ms = <50>;
 		interrupts-extended = <&pinctrl_ap 102 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&pinctrl_ap 33 GPIO_ACTIVE_LOW>;
 		clocks = <&touchclk>;

@@ -70,6 +70,14 @@ properties:
       firmware payload.
     type: boolean
 
+  apple,z2-firmware-settle-delay-ms:
+    description:
+      Time required for the controller to settle after firmware upload. When
+      present, the terminal firmware WAIT_IRQ record is a compatibility marker
+      and the driver waits for this delay instead of a firmware-ready IRQ.
+    minimum: 1
+    maximum: 5000
+
   firmware-name:
     maxItems: 1
 
@@ -140,7 +148,6 @@ allOf:
         - pinctrl-names
         - spi-cpha
         - spi-cpol
-        - apple,z2-bpw16-min-len
         - apple,z2-no-init-ack
   - if:
       properties:
@@ -175,6 +182,19 @@ allOf:
       required:
         - hv-supply
         - core-supply
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,j207-touchscreen
+            - apple,j208-touchscreen
+            - apple,d20-touchscreen
+            - apple,d201-touchscreen
+            - apple,d21-touchscreen
+            - apple,d211-touchscreen
+    then:
+      required:
+        - apple,z2-firmware-settle-delay-ms
 
 unevaluatedProperties: false
 

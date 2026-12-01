@@ -1,0 +1,149 @@
+diff --git a/makez2fw/mtfw.c b/makez2fw/mtfw.c
+index e0bbab6..b351d25 100644
+--- a/makez2fw/mtfw.c
++++ b/makez2fw/mtfw.c
+@@ -228,6 +228,8 @@ static int mtfw_dynamic_calibration_provider(const char *name, unsigned *provide
+         { "orb-gap-cal", MTFW_CAL_ORB_GAP },
+         { "orb-force-cal", MTFW_CAL_ORB_FORCE },
+         { "shape-dynamic-accel-cal", MTFW_CAL_SHAPE_ACCEL },
++        { "multitouch-to-display-offset", MTFW_CAL_DISPLAY_OFFSET },
++        { "firefly-calibration", MTFW_CAL_FIREFLY },
+     };
+     unsigned i;
+ 
+@@ -817,8 +819,22 @@ static mtfw_item_t *mtfw_load_hbpp_firmware(epelem_t seq, const char *syscfg,
+     unsigned long len;
+     unsigned long long addr, mask, val;
+     const char *type, *desc, *syscfg_key;
++    mtfw_config_t config = {0};
+     int mode = GEN_2;
+ 
++    if(cfg)
++        config = *cfg;
++    /* Array profiles keep their configuration beside the upload records. */
++    for(seql = eplist_array_first(seq); seql; seql = eplist_next(seql)) {
++        type = eplist_get_string(eplist_dict_find(seql, "Type", EPLIST_STRING));
++        if(type && !strcmp(type, "Config")) {
++            if(!config.valid_mask)
++                mtfw_parse_hbpp_config(seql, &config);
++            break;
++        }
++    }
++    cfg = &config;
++
+     if(!mtfw_item_add(&ptail, MTFW_SET_TYPE, &mode, 4, 1))
+         goto fail;
+ 
+@@ -852,6 +868,13 @@ static mtfw_item_t *mtfw_load_hbpp_firmware(epelem_t seq, const char *syscfg,
+             continue;
+         }
+ 
++        if(!strcmp(type, "RequestCalibration")) {
++            if(!mtfw_item_add(&ptail, MTFW_WRITE_ACK, "\x1F\x01", 2, 1))
++                goto fail;
++            seql = eplist_next(seql);
++            continue;
++        }
++
+         elem = eplist_dict_find(seql, "Address", EPLIST_INTEGER);
+         if(!elem) {
+             fprintf(stderr, "HBPP item has no address (%s).\n", desc ? desc : type);
+@@ -867,6 +890,29 @@ static mtfw_item_t *mtfw_load_hbpp_firmware(epelem_t seq, const char *syscfg,
+             if(!mtfw_item_add_regwr(&ptail, addr, mask, val))
+                 goto fail;
+         } else if(!strcmp(type, "Binary") || !strcmp(type, "Property")) {
++            if(options->dynamic_calibration && !strcmp(type, "Property")) {
++                mtfw_calibration_t calibration;
++                const char *provider = eplist_get_string(
++                    eplist_dict_find(seql, "Property", EPLIST_STRING));
++                unsigned long long max_size = eplist_get_integer(
++                    eplist_dict_find(seql, "MaxSize", EPLIST_INTEGER));
++
++                if(!provider || !addr || addr > UINT32_MAX || !max_size ||
++                   max_size > UINT32_MAX ||
++                   !mtfw_dynamic_calibration_provider(provider,
++                                                      &calibration.provider)) {
++                    fprintf(stderr, "Unsupported dynamic HBPP property (%s).\n",
++                            provider ? provider : "missing provider");
++                    goto fail;
++                }
++                calibration.address = addr;
++                calibration.max_size = max_size;
++                if(!mtfw_item_add(&ptail, MTFW_SEND_CALIBRATION,
++                                  &calibration, sizeof(calibration), 1))
++                    goto fail;
++                seql = eplist_next(seql);
++                continue;
++            }
+             bits = NULL;
+             len = 0;
+             syscfg_key = eplist_get_string(eplist_dict_find(seql, "SysConfigKey", EPLIST_STRING));
+@@ -913,8 +959,8 @@ mtfw_item_t *mtfw_load_firmware(const char *pers, const char *fname,
+     eplist_t epl = NULL;
+     epelem_t root, fw, fwcfg, seq, seql, act;
+     mtfw_config_t raw_config;
+-    void *bits, *fwcfgbits = NULL;
+-    unsigned long len;
++    void *bits, *fwcfgbits = NULL, *single_blob = NULL;
++    unsigned long len, single_blob_len = 0;
+     unsigned long long addr, mask, val, max_size;
+     const char *acts;
+     int mode, i;
+@@ -978,6 +1024,15 @@ mtfw_item_t *mtfw_load_firmware(const char *pers, const char *fname,
+             if(!mtfw_item_add(&ptail, MTFW_WRITE, "\x1A\xA1\x18\xE1\x18\xE1\x18\xE1\x18\xE1\x18\xE1\x18\xE1\x18\xE1", 16, 1))
+                 goto fail;
+ 
++        /* Mobile single-blob profiles describe their own calibration and boot. */
++        fwcfg = eplist_dict_find(fw, "Firmware Config", EPLIST_DATA);
++        if(fwcfg) {
++            single_blob = eplist_get_data(seq, &single_blob_len);
++            if(!single_blob || !single_blob_len)
++                goto fail;
++            goto load_config;
++        }
++
+         bits = mtfw_request_cal(syscfg, "prox-calibration", &len);
+         if(bits)
+             if(!mtfw_item_add_calload(&ptail, 0x10009600, bits, len))
+@@ -1047,6 +1102,7 @@ mtfw_item_t *mtfw_load_firmware(const char *pers, const char *fname,
+             goto fail;
+         }
+ 
++load_config:
+         fwcfgbits = eplist_get_data(fwcfg, &len);
+         if(!fwcfgbits) {
+             fprintf(stderr, "Configuration blob did not decode correctly.\n");
+@@ -1136,6 +1192,13 @@ mtfw_item_t *mtfw_load_firmware(const char *pers, const char *fname,
+             seql = eplist_next(seql);
+         }
+ 
++        if(single_blob) {
++            if(!mtfw_item_add(&ptail, MTFW_WRITE_ACK, single_blob,
++                              single_blob_len, 0))
++                goto fail;
++            single_blob = NULL;
++        }
++
+         seq = eplist_dict_find(root, "Boot Sequence", EPLIST_ARRAY);
+         if(!seq) {
+             fprintf(stderr, "Failed to find boot sequence.\n");
+@@ -1187,5 +1250,6 @@ mtfw_item_t *mtfw_load_firmware(const char *pers, const char *fname,
+ fail:
+     eplist_free(epl);
+     free(fwcfgbits);
++    free(single_blob);
+     return NULL;
+ }
+diff --git a/makez2fw/mtfw.h b/makez2fw/mtfw.h
+index 28b15e9..676c592 100644
+--- a/makez2fw/mtfw.h
++++ b/makez2fw/mtfw.h
+@@ -22,6 +22,8 @@
+ #define MTFW_CAL_ORB_GAP     1
+ #define MTFW_CAL_ORB_FORCE   2
+ #define MTFW_CAL_SHAPE_ACCEL 3
++#define MTFW_CAL_DISPLAY_OFFSET 4
++#define MTFW_CAL_FIREFLY      5
+ 
+ #define MTFW_RAW_XFER_RX_BIT_REVERSE (1u << 0)
+ 
