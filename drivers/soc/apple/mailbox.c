@@ -32,6 +32,30 @@
 #include <linux/types.h>
 #include "mailbox.h"
 
+#define APPLE_AKF_MBOX_IRQ_MASK		0x0
+#define APPLE_AKF_MBOX_IRQ_ENABLE	0x4
+
+#define APPLE_AKF_MBOX_IRQ_A2I_EMPTY BIT(0)
+#define APPLE_AKF_MBOX_IRQ_A2I_NOT_EMPTY BIT(4)
+#define APPLE_AKF_MBOX_IRQ_I2A_EMPTY BIT(8)
+#define APPLE_AKF_MBOX_IRQ_I2A_NOT_EMPTY BIT(12)
+
+#define APPLE_AKF_MBOX_CONTROL_ENABLE	BIT(0)
+#define APPLE_AKF_MBOX_CONTROL_FULL	BIT(16)
+#define APPLE_AKF_MBOX_CONTROL_EMPTY	BIT(17)
+
+#define APPLE_AKF_MBOX_A2I_CONTROL	0x8
+#define APPLE_AKF_MBOX_A2I_SEND0	0x10
+#define APPLE_AKF_MBOX_A2I_SEND1	0x14
+#define APPLE_AKF_MBOX_A2I_RECV0	0x18
+#define APPLE_AKF_MBOX_A2I_RECV1	0x1c
+
+#define APPLE_AKF_MBOX_I2A_CONTROL	0x20
+#define APPLE_AKF_MBOX_I2A_SEND0	0x30
+#define APPLE_AKF_MBOX_I2A_SEND1	0x34
+#define APPLE_AKF_MBOX_I2A_RECV0	0x38
+#define APPLE_AKF_MBOX_I2A_RECV1	0x3c
+
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
 
@@ -80,10 +104,18 @@
 
 #define APPLE_MBOX_TX_TIMEOUT 500
 
+enum irq_control_type {
+	APPLE_MBOX_IRQ_CTL_NONE = 0,
+	APPLE_MBOX_IRQ_CTL_ACK,
+	APPLE_MBOX_IRQ_CTL_MASK,
+};
+
 struct apple_mbox_hw {
 	unsigned int control_full;
 	unsigned int control_empty;
+	unsigned int control_enable;
 
+	bool is_96bit;
 	unsigned int a2i_control;
 	unsigned int a2i_send0;
 	unsigned int a2i_send1;
@@ -92,7 +124,7 @@ struct apple_mbox_hw {
 	unsigned int i2a_recv0;
 	unsigned int i2a_recv1;
 
-	bool has_irq_controls;
+	enum irq_control_type irq_control_type;
 	unsigned int irq_enable;
 	unsigned int irq_ack;
 	unsigned int irq_bit_recv_not_empty;
@@ -133,10 +165,10 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 		 * If the FIFO is already empty before the ack it will fire again
 		 * immediately after the ack.
 		 */
-		if (mbox->hw->has_irq_controls) {
+		if (mbox->hw->irq_control_type == APPLE_MBOX_IRQ_CTL_ACK)
 			writel_relaxed(mbox->hw->irq_bit_send_empty,
 				       mbox->regs + mbox->hw->irq_ack);
-		}
+
 		enable_irq(mbox->irq_send_empty);
 		reinit_completion(&mbox->tx_empty);
 		spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -154,8 +186,9 @@ int apple_mbox_send(struct apple_mbox *mbox, const struct apple_mbox_msg msg,
 	}
 
 	writeq_relaxed(msg.msg0, mbox->regs + mbox->hw->a2i_send0);
-	writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
-		       mbox->regs + mbox->hw->a2i_send1);
+	if (mbox->is_96bit)
+		writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
+			       mbox->regs + mbox->hw->a2i_send1);
 
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
 
@@ -191,9 +224,10 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 
 	while (!(mbox_ctrl & mbox->hw->control_empty)) {
 		msg.msg0 = readq_relaxed(mbox->regs + mbox->hw->i2a_recv0);
-		msg.msg1 = FIELD_GET(
-			APPLE_MBOX_MSG1_MSG,
-			readq_relaxed(mbox->regs + mbox->hw->i2a_recv1));
+		if (mbox->is_96bit)
+			msg.msg1 = FIELD_GET(APPLE_MBOX_MSG1_MSG,
+				   readq_relaxed(mbox->regs +
+						 mbox->hw->i2a_recv1));
 
 		mbox->rx(mbox, msg, mbox->cookie);
 		ret++;
@@ -208,10 +242,9 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 	 * those two the interrupt will just fire again immediately after the
 	 * ack since it's level triggered.
 	 */
-	if (mbox->hw->has_irq_controls) {
+	if (mbox->hw->irq_control_type == APPLE_MBOX_IRQ_CTL_ACK)
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
-	}
 
 	return ret;
 }
@@ -259,11 +292,10 @@ int apple_mbox_start(struct apple_mbox *mbox)
 	 * the mailbox level so that both hardware revisions behave almost
 	 * the same.
 	 */
-	if (mbox->hw->has_irq_controls) {
+	if (mbox->hw->irq_control_type)
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty |
 				       mbox->hw->irq_bit_send_empty,
 			       mbox->regs + mbox->hw->irq_enable);
-	}
 
 	enable_irq(mbox->irq_recv_not_empty);
 	mbox->active = true;
@@ -347,6 +379,8 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	if (!mbox->hw)
 		return -EINVAL;
 
+	mbox->is_96bit = mbox->hw->is_96bit;
+
 	mbox->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mbox->regs))
 		return PTR_ERR(mbox->regs);
@@ -389,6 +423,13 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, mbox);
+
+	if (mbox->hw->control_enable) {
+		writel(mbox->hw->control_enable, mbox->regs +
+		       mbox->hw->a2i_control);
+		writel(mbox->hw->control_enable, mbox->regs +
+		       mbox->hw->i2a_control);
+	}
 	return 0;
 }
 
@@ -396,6 +437,7 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_T8015_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
@@ -404,13 +446,32 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.i2a_recv0 = APPLE_ASC_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_ASC_MBOX_I2A_RECV1,
 
-	.has_irq_controls = false,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
+};
+
+static const struct apple_mbox_hw apple_mbox_akf_hw = {
+	.control_full = APPLE_AKF_MBOX_CONTROL_FULL,
+	.control_empty = APPLE_AKF_MBOX_CONTROL_EMPTY,
+	.control_enable = APPLE_AKF_MBOX_CONTROL_ENABLE,
+
+	.is_96bit = false,
+	.a2i_control = APPLE_AKF_MBOX_A2I_CONTROL,
+	.a2i_send0 = APPLE_AKF_MBOX_A2I_SEND0,
+
+	.i2a_control = APPLE_AKF_MBOX_I2A_CONTROL,
+	.i2a_recv0 = APPLE_AKF_MBOX_I2A_RECV0,
+
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_MASK,
+	.irq_enable = APPLE_AKF_MBOX_IRQ_ENABLE,
+	.irq_bit_recv_not_empty = APPLE_AKF_MBOX_IRQ_I2A_NOT_EMPTY,
+	.irq_bit_send_empty = APPLE_AKF_MBOX_IRQ_A2I_EMPTY,
 };
 
 static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_ASC_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
@@ -419,13 +480,14 @@ static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.i2a_recv0 = APPLE_ASC_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_ASC_MBOX_I2A_RECV1,
 
-	.has_irq_controls = false,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
 };
 
 static const struct apple_mbox_hw apple_mbox_m3_hw = {
 	.control_full = APPLE_M3_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_M3_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_M3_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_M3_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_M3_MBOX_A2I_SEND1,
@@ -434,7 +496,7 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 	.i2a_recv0 = APPLE_M3_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_M3_MBOX_I2A_RECV1,
 
-	.has_irq_controls = true,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_ACK,
 	.irq_enable = APPLE_M3_MBOX_IRQ_ENABLE,
 	.irq_ack = APPLE_M3_MBOX_IRQ_ACK,
 	.irq_bit_recv_not_empty = APPLE_M3_MBOX_IRQ_I2A_NOT_EMPTY,
@@ -444,6 +506,7 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
+	{ .compatible = "apple,akf-mailbox-v1", .data = &apple_mbox_akf_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },
 	{}
 };
